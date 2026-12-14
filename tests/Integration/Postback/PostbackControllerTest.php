@@ -153,6 +153,94 @@ test('offer token rejects postback for a click routed to a different offer', fun
     expect($count)->toBe(0);
 });
 
+test('offer token accepts a click of another offer that leads to the same partner link', function (): void {
+    $cid = clickId($this);
+    $this->oRepo->update($this->offer->id, [
+        'name' => 'PB Offer',
+        'url' => 'https://partner.example/click?pid=7&offer_id=15&sub1={click_id}&sub2={campaign_slug}',
+        'postback_urls' => ['https://clicked.example/postback?click={click_id}'],
+    ]);
+    $twin = $this->oRepo->create([
+        'name' => 'Twin Offer',
+        'url' => 'https://partner.example/click?offer_id=15&pid=7&sub1={click_id}',
+        'is_active' => '1',
+        'postback_urls' => ['https://token.example/postback?click={click_id}'],
+    ]);
+
+    $sent = [];
+    $ctrl = new PostbackController(
+        $this->oRepo,
+        new CampaignRepository($this->db, new CampaignIdGenerator()),
+        $this->db,
+        new TelegramNotifier('token', '1001,1002', function (string $url, array $payloads) use (&$sent): array {
+            foreach ($payloads as $chat => $payload) $sent[] = [(string)$chat, json_decode($payload, true)['text']];
+            return array_map(static fn (): string => '{"ok":true}', $payloads);
+        }),
+        new PostbackOutbox($this->db, $this->oRepo, new MacroExpander()),
+        new SettingsRepository($this->db),
+        new NotificationRegistry(),
+    );
+    $app = \Slim\Factory\AppFactory::create();
+    $app->get('/postback', $ctrl);
+    $app->addRoutingMiddleware();
+    $app->add(new \App\Postback\RequestLogMiddleware(new \App\Shared\Postback\RequestLog($this->db)));
+    $this->db->execute('DELETE FROM core.postback_requests');
+
+    $params = ['subid' => $cid, 'token' => $twin->postbackToken, 'event' => 'registration', 'status' => 'approved'];
+    expect($app->handle(pbRequest($params))->getStatusCode())->toBe(200);
+
+    // Everything is credited to the offer the visitor was sent to, not to the token's one.
+    $rows = $this->db->fetchAll('SELECT click_id, offer_id, event_type FROM core.conversions');
+    expect($rows)->toBe([['click_id' => $cid, 'offer_id' => $this->offer->id, 'event_type' => 'registration']]);
+    expect($this->db->fetchScalar('SELECT offer_id FROM core.postback_requests'))->toBe($this->offer->id);
+    $deliveries = array_column($this->db->fetchAll('SELECT target_url FROM core.postback_deliveries'), 'target_url');
+    expect($deliveries)->toHaveCount(1);
+    expect($deliveries[0])->toStartWith('https://clicked.example/');
+    expect(array_column($sent, 0))->toBe(['1001', '1002']);
+    expect($sent[0][1])->toContain('PB Offer')->not->toContain('Twin Offer');
+
+    // The same event reported with the click's own token is a retry: no second
+    // conversion, delivery or message.
+    expect($app->handle(pbRequest(['token' => $this->offer->postbackToken] + $params))->getStatusCode())->toBe(200);
+    expect((int)$this->db->fetchScalar('SELECT count(*) FROM core.conversions'))->toBe(1);
+    expect((int)$this->db->fetchScalar('SELECT count(*) FROM core.postback_deliveries'))->toBe(1);
+    expect($sent)->toHaveCount(2);
+
+    // A changed status is news and is announced again.
+    $app->handle(pbRequest(['status' => 'rejected'] + $params));
+    expect($sent)->toHaveCount(4);
+});
+
+test('offer token rejects a click of another account or offer in the same partner network', function (string $url): void {
+    $cid = clickId($this);
+    $this->oRepo->update($this->offer->id, ['name' => 'PB Offer', 'url' => 'https://partner.example/click?pid=7&offer_id=15&sub1={click_id}']);
+    $own = ['subid' => $cid, 'token' => $this->offer->postbackToken, 'payout' => '5'];
+    ($this->ctrl)(pbRequest($own), new Response());
+    $other = $this->oRepo->create(['name' => 'Other Offer', 'url' => $url, 'is_active' => '1']);
+
+    $resp = ($this->ctrl)(pbRequest(['subid' => $cid, 'token' => $other->postbackToken, 'payout' => '99', 'status' => 'rejected']), new Response());
+
+    expect($resp->getStatusCode())->toBe(409);
+    $row = $this->db->fetchOne('SELECT payout, status FROM core.conversions WHERE click_id = :cid', ['cid' => $cid]);
+    expect((float)$row['payout'])->toBe(5.0);
+    expect($row['status'])->toBe('approved');
+})->with([
+    'another account' => 'https://partner.example/click?pid=8&offer_id=15&sub1={click_id}',
+    'another offer'   => 'https://partner.example/click?pid=7&offer_id=16&sub1={click_id}',
+    'another path'    => 'https://partner.example/other?pid=7&offer_id=15&sub1={click_id}',
+    'no account'      => 'https://partner.example/click?sub1={click_id}',
+]);
+
+test('offer token rejects a click routed without an offer', function (): void {
+    $cid = clickId($this);
+    $this->db->execute('UPDATE stats.clicks SET offer_id = NULL');
+
+    $resp = ($this->ctrl)(pbRequest(['subid' => $cid, 'token' => $this->offer->postbackToken]), new Response());
+
+    expect($resp->getStatusCode())->toBe(409);
+    expect((int)$this->db->fetchScalar('SELECT count(*) FROM core.conversions'))->toBe(0);
+});
+
 test('shared offer accepts postback for click from any campaign', function (): void {
     $cid = clickId($this);
 

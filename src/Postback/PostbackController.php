@@ -231,8 +231,16 @@ final class PostbackController
             // register conversions for clicks that were actually routed to
             // that offer. Without this, anyone holding one offer's token could
             // POST another offer's subid and overwrite/hijack its conversion.
-            if ((string)($clickRow['offer_id'] ?? '') !== $offer->id) {
-                return $this->json($response, ['ok' => false, 'error' => 'token/click offer mismatch'], 409);
+            // Offers that lead to the same partner link are one offer for the
+            // partner, which reports all of them with a single token: credit
+            // the offer the visitor was actually sent to.
+            $clickOfferId = (string)($clickRow['offer_id'] ?? '');
+            if ($clickOfferId !== $offer->id) {
+                $clickOffer = $clickOfferId !== '' ? $this->offers->findById($clickOfferId) : null;
+                if ($clickOffer === null || !$clickOffer->leadsToSameLinkAs($offer)) {
+                    return $this->json($response, ['ok' => false, 'error' => 'token/click offer mismatch'], 409);
+                }
+                $offer = $clickOffer;
             }
         }
 
@@ -305,7 +313,9 @@ final class PostbackController
             ]);
         }
 
-        if ($this->tg->isConfigured() && $this->settings->getBool('notif_conv_click_enabled', true)) {
+        // A repeat that changed nothing (a retry, or the same event reported with
+        // the token of a twin offer) is not a new conversion to announce.
+        if ($convRow !== null && $this->tg->isConfigured() && $this->settings->getBool('notif_conv_click_enabled', true)) {
             $appUrl = rtrim((string)($_ENV['APP_URL'] ?? 'https://slimtds.local'), '/');
             $landerHost = (string)($clickRow['lander_host'] ?? '');
             $landerBtn  = (string)($clickRow['lander_button'] ?? '');

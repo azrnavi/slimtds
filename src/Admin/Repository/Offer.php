@@ -58,4 +58,35 @@ final readonly class Offer
             tracking: is_array($row['tracking'] ?? null) ? $row['tracking'] : (json_decode((string)($row['tracking'] ?? '{}'), true) ?: []),
         );
     }
+
+    /**
+     * Whether both offers send visitors to the same partner link. Parameters
+     * that are empty or hold nothing but a visit macro (click id, sub ids) are
+     * ignored; everything else may name the partner account or its offer and
+     * must match, whatever the order of parameters.
+     */
+    public function leadsToSameLinkAs(self $other): bool
+    {
+        $link = self::fixedLink($this->url);
+        return $link !== null && $link === self::fixedLink($other->url);
+    }
+
+    /** @return array{string, string, string, list<string>}|null host, path, fragment and fixed query parameters */
+    private static function fixedLink(string $url): ?array
+    {
+        $parts = parse_url(trim($url));
+        if (!is_array($parts) || ($parts['host'] ?? '') === '') return null;
+
+        // {spin:...} picks one of the fixed values written in the link itself,
+        // so unlike the other macros it is a part of the address.
+        $fixed = array_values(array_filter(
+            explode('&', $parts['query'] ?? ''),
+            static fn (string $param): bool => $param !== ''
+                && !preg_match('/^[^=]*=(?:\{(?!spin\b)[^{}]*\})?$/', $param),
+        ));
+        sort($fixed, SORT_STRING);
+
+        $port = isset($parts['port']) ? ':' . $parts['port'] : '';
+        return [strtolower($parts['host']) . $port, $parts['path'] ?? '/', $parts['fragment'] ?? '', $fixed];
+    }
 }
